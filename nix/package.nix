@@ -2,7 +2,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "midi-daemon";
-  version = "0.4.9";
+  version = "0.9.6";
 
   src = lib.cleanSource ../.;
 
