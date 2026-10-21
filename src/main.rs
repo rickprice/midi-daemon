@@ -406,6 +406,7 @@ enum Cmd {
 }
 
 #[derive(Parser)]
+#[command(version)]
 #[command(about = "A Lua-scriptable MIDI routing daemon")]
 struct Cli {
     /// Log level (e.g. debug, info, warn, error)
