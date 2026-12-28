@@ -25,10 +25,6 @@ use config::Config;
 use obs::ObsManager;
 use route::Route;
 
-/// How long to wait for routes to run `on_shutdown()` before exiting anyway.
-/// Must stay below `TimeoutStopSec=` in the systemd units.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-
 // ── OSC dispatch ──────────────────────────────────────────────────────────────
 
 /// A map from route name to an OSC injector closure.
@@ -203,8 +199,7 @@ impl Daemon {
         let names: Vec<String> = self.routes.keys().cloned().collect();
         for name in names {
             let path = self.routes_dir.join(format!("{name}.lua"));
-            let old_ports = self.routes.get(&name).map(route::Route::ports_rc);
-            match Route::start(&path, &self.config, old_ports, &self.obs_manager) {
+            match Route::start(&path, &self.config, self.routes.get_mut(&name), &self.obs_manager) {
                 Ok(route) => {
                     self.conn_mgr.register_route(&name, route.port_decl(), &route.connect_decl);
                     self.register_route_osc(&name, &route);
@@ -226,8 +221,7 @@ impl Daemon {
 
         if path.exists() {
             info!("Detected change in {}.lua — reloading", name);
-            let old_ports = self.routes.get(&name).map(route::Route::ports_rc);
-            match Route::start(path, &self.config, old_ports, &self.obs_manager) {
+            match Route::start(path, &self.config, self.routes.get_mut(&name), &self.obs_manager) {
                 Ok(route) => {
                     self.conn_mgr.register_route(&name, route.port_decl(), &route.connect_decl);
                     self.conn_mgr.apply_all();
@@ -240,7 +234,12 @@ impl Daemon {
                 Err(e) => error!("Failed to reload route {}: {}", name, e),
             }
         } else {
-            self.routes.remove(&name);
+            // Wait for its state to be saved: some editors replace a file by
+            // removing it first, so the route may be about to start again.
+            if let Some(thread) = self.routes.remove(&name).and_then(|mut r| r.shutdown())
+                && !route::wait_until_stopped(&thread, Instant::now() + route::STOP_TIMEOUT) {
+                error!("Route '{}' did not stop within {:?}", name, route::STOP_TIMEOUT);
+            }
             self.conn_mgr.unregister_route(&name);
             self.unregister_route_osc(&name);
             self.unregister_route_obs(&name);
@@ -304,14 +303,11 @@ impl Daemon {
         let deadline = Instant::now() + timeout;
         let handles: Vec<(String, std::thread::JoinHandle<()>)> = std::mem::take(&mut self.routes)
             .into_iter()
-            .filter_map(|(name, route)| route.shutdown().map(|h| (name, h)))
+            .filter_map(|(name, mut route)| route.shutdown().map(|h| (name, h)))
             .collect();
         let mut all_stopped = true;
         for (name, h) in handles {
-            while !h.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if !h.is_finished() {
+            if !route::wait_until_stopped(&h, deadline) {
                 error!(
                     "Route '{}' did not stop within {:?} — exiting without it; its state may not be saved",
                     name, timeout
@@ -583,7 +579,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    daemon.graceful_shutdown(SHUTDOWN_TIMEOUT);
+    daemon.graceful_shutdown(route::STOP_TIMEOUT);
     Ok(())
 }
 
@@ -591,13 +587,11 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Start a route from `script` without opening ALSA ports.
+    /// Write a route script and let the daemon pick it up, as the file watcher does.
     fn add_route(daemon: &mut Daemon, name: &str, script: &str) {
         let path = daemon.routes_dir.join(format!("{name}.lua"));
         std::fs::write(&path, script).unwrap();
-        let ports = route::RoutePorts::without_alsa(&route::PortDecl::default());
-        let route = Route::start(&path, &daemon.config, Some(ports), &daemon.obs_manager).unwrap();
-        daemon.routes.insert(name.to_string(), route);
+        daemon.handle_route_changed(&path);
     }
 
     fn test_daemon(dir: &Path) -> Daemon {
@@ -657,6 +651,39 @@ mod tests {
         daemon.graceful_shutdown(Duration::from_millis(500));
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(saved_count(&dir, "good"), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each copy adds 1 to the count it loaded, and appends to `log` when it stops.
+    fn generation_script(log: &Path) -> String {
+        format!(
+            "function on_startup() n = (load_state().n or 0) + 1 end
+             function on_shutdown()
+                 save_state({{ n = n }})
+                 local f = io.open({log:?}, 'a'); f:write(n, ' '); f:close()
+             end"
+        )
+    }
+
+    #[tokio::test]
+    async fn reload_stops_old_copy_and_hands_over_its_state() {
+        let dir = std::env::temp_dir().join("midi_daemon_test_reload_handover");
+        let mut daemon = test_daemon(&dir);
+        let log = dir.join("log");
+        let script = generation_script(&log);
+
+        add_route(&mut daemon, "r", &script);
+        add_route(&mut daemon, "r", &script); // edited
+        daemon.reload_all_routes(); // config changed
+        add_route(&mut daemon, "r", "function on_startup( -- syntax error"); // keeps running
+        std::fs::remove_file(daemon.routes_dir.join("r.lua")).unwrap();
+        daemon.handle_route_changed(&daemon.routes_dir.join("r.lua")); // removed
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "1 2 3 ");
+        add_route(&mut daemon, "r", &script); // and put back
+        daemon.graceful_shutdown(Duration::from_secs(5));
+
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "1 2 3 4 ");
+        assert_eq!(saved_count(&dir, "r"), Some(4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
