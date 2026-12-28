@@ -157,6 +157,17 @@ impl RoutePorts {
         }))
     }
 
+    /// Ports that open nothing, for tests on machines without an ALSA sequencer.
+    #[cfg(test)]
+    pub fn without_alsa(decl: &PortDecl) -> Rc<Self> {
+        Rc::new(RoutePorts {
+            out_conns: HashMap::new(),
+            midi_fwds: HashMap::new(),
+            _in_conns: Vec::new(),
+            decl: decl.clone(),
+        })
+    }
+
     /// Point all input callbacks at a new event channel (used on hot-reload).
     fn redirect_inputs(&self, new_tx: &mpsc::Sender<RouteEvent>) {
         for fwd in self.midi_fwds.values() {
@@ -169,7 +180,7 @@ impl RoutePorts {
 /// Dropping this stops everything cleanly.
 pub struct Route {
     ports: Rc<RoutePorts>,
-    _timer: Arc<Timer>,
+    timer: Arc<Timer>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Sender into the route's event channel, used by the global OSC dispatcher.
     osc_tx: mpsc::Sender<RouteEvent>,
@@ -191,8 +202,24 @@ impl Route {
 
     /// Send a graceful-shutdown command and return the event-loop thread handle
     /// so the caller can join it (waiting for state to be saved).
+    ///
+    /// Never blocks. Events already queued are still handled first, so the
+    /// state saved by `on_shutdown()` includes them.
     pub fn shutdown(mut self) -> Option<std::thread::JoinHandle<()>> {
-        let _ = self.osc_tx.try_send(RouteEvent::Shutdown);
+        // No more ticks: they would only compete with the backlog for queue space.
+        self.timer.stop();
+        if let Err(mpsc::error::TrySendError::Full(event)) =
+            self.osc_tx.try_send(RouteEvent::Shutdown)
+        {
+            // The command must not be lost, or on_shutdown() never runs. Wait for
+            // space on a separate thread: we may be inside the tokio runtime
+            // (where blocking_send panics), and one busy route must not delay
+            // telling the others to stop.
+            let tx = self.osc_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.blocking_send(event);
+            });
+        }
         self.thread.take()
     }
 
@@ -381,7 +408,7 @@ impl Route {
 
         Ok(Route {
             ports,
-            _timer: timer,
+            timer,
             thread: Some(thread),
             osc_tx,
             connect_decl,

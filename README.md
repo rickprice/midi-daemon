@@ -260,8 +260,11 @@ the system shutting down — it:
    [Route state persistence](#route-state-persistence)).
 3. Exits cleanly.
 
-`systemctl stop` will wait up to 30 seconds for this to complete before
-sending SIGKILL.
+Events already queued for a route are handled before its `on_shutdown()` runs,
+so the saved state includes them. If a route is still running after 10 seconds
+(for example, its script is stuck in a loop), the daemon logs an error naming
+it and exits anyway; that route's `on_shutdown()` may not have run. The service
+files give the daemon 30 seconds before systemd sends SIGKILL.
 
 ### Control socket
 
