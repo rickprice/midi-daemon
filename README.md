@@ -6,7 +6,7 @@ Drop in or edit a `.lua` file and the daemon hot-reloads it automatically.
 
 ## Requirements
 
-- Rust 1.85 or later (the crate uses the Rust 2024 edition)
+- Rust 1.91 or later
 - ALSA development headers: `sudo pacman -S alsa-lib`
 
 ## Build
