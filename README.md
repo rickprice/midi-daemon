@@ -168,6 +168,11 @@ cp my-route.lua ~/.config/midi-daemon/routes.d/
 rm ~/.config/midi-daemon/routes.d/my-route.lua
 ```
 
+When a route is edited, its running copy is stopped first, including its
+`on_shutdown()`, and then the new version starts, so state saved there carries
+over. If the edited script has a syntax error, the daemon logs it and keeps the
+running copy.
+
 Edit `config.toml` — the daemon detects the change and reloads all routes
 with the updated configuration automatically (no restart needed).
 
@@ -358,8 +363,8 @@ function on_tick(tick, bpm, ppqn) end
 -- Other msg fields vary by type (see below).
 function on_midi(msg) end
 
--- Optional lifecycle hooks: called once right after init(), and once on
--- graceful shutdown, respectively. Commonly used with load_state()/
+-- Optional lifecycle hooks: called once right after init(), and once when the
+-- route stops (service stop, reload, or removal), respectively. Commonly used with load_state()/
 -- save_state() to persist state across restarts (see "Route state
 -- persistence" below), but take no implicit arguments of their own.
 function on_startup() end

@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -89,6 +90,16 @@ impl RoutePorts {
         decl: &PortDecl,
         initial_tx: &mpsc::Sender<RouteEvent>,
     ) -> Result<Rc<Self>> {
+        // Test machines have no ALSA sequencer: open nothing there.
+        if cfg!(test) {
+            return Ok(Rc::new(RoutePorts {
+                out_conns: HashMap::new(),
+                midi_fwds: HashMap::new(),
+                _in_conns: Vec::new(),
+                decl: decl.clone(),
+            }));
+        }
+
         let base = format!("midi-daemon:{route_name}");
         let is_default = decl.is_default();
 
@@ -157,17 +168,6 @@ impl RoutePorts {
         }))
     }
 
-    /// Ports that open nothing, for tests on machines without an ALSA sequencer.
-    #[cfg(test)]
-    pub fn without_alsa(decl: &PortDecl) -> Rc<Self> {
-        Rc::new(RoutePorts {
-            out_conns: HashMap::new(),
-            midi_fwds: HashMap::new(),
-            _in_conns: Vec::new(),
-            decl: decl.clone(),
-        })
-    }
-
     /// Point all input callbacks at a new event channel (used on hot-reload).
     fn redirect_inputs(&self, new_tx: &mpsc::Sender<RouteEvent>) {
         for fwd in self.midi_fwds.values() {
@@ -176,8 +176,23 @@ impl RoutePorts {
     }
 }
 
+/// How long to wait for a route to handle its queued events and run
+/// `on_shutdown()`. Must stay below `TimeoutStopSec=` in the systemd units.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wait until `thread` ends or `deadline` passes. Returns whether it ended.
+pub fn wait_until_stopped(thread: &std::thread::JoinHandle<()>, deadline: Instant) -> bool {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 /// A running route: owns its MIDI ports, Lua VM, timer, and OSC sockets.
-/// Dropping this stops everything cleanly.
+/// Dropping this does not stop the event loop; call [`Route::shutdown`].
 pub struct Route {
     ports: Rc<RoutePorts>,
     timer: Arc<Timer>,
@@ -205,7 +220,7 @@ impl Route {
     ///
     /// Never blocks. Events already queued are still handled first, so the
     /// state saved by `on_shutdown()` includes them.
-    pub fn shutdown(mut self) -> Option<std::thread::JoinHandle<()>> {
+    pub fn shutdown(&mut self) -> Option<std::thread::JoinHandle<()>> {
         // No more ticks: they would only compete with the backlog for queue space.
         self.timer.stop();
         if let Err(mpsc::error::TrySendError::Full(event)) =
@@ -255,12 +270,6 @@ impl Route {
 }
 
 impl Route {
-    /// Return a clone of the ports Arc so the caller can pass them to a new `Route::start`
-    /// without consuming (and stopping) this route first.
-    pub fn ports_rc(&self) -> Rc<RoutePorts> {
-        Rc::clone(&self.ports)
-    }
-
     pub fn port_decl(&self) -> &PortDecl {
         &self.ports.decl
     }
@@ -269,11 +278,14 @@ impl Route {
     // spawn the event-loop thread) — each step depends on the previous one's
     // result, so splitting it up would just thread the same local state through
     // several helper functions.
+    //
+    // On a reload, `previous` is the running copy. It is stopped only once
+    // nothing here can fail any more, so a failed reload leaves it running.
     #[allow(clippy::too_many_lines)]
     pub fn start(
         lua_path: &Path,
         config: &Arc<Config>,
-        existing_ports: Option<Rc<RoutePorts>>,
+        previous: Option<&mut Route>,
         obs_manager: &Arc<crate::obs::ObsManager>,
     ) -> Result<Self> {
         let name = lua_path
@@ -284,6 +296,15 @@ impl Route {
 
         let script = std::fs::read_to_string(lua_path)
             .with_context(|| format!("Failed to read {}", lua_path.display()))?;
+
+        if previous.is_some() {
+            // Keep the running copy if the edited script has a syntax error.
+            Lua::new()
+                .load(&script)
+                .set_name(&name)
+                .into_function()
+                .map_err(|e| anyhow::anyhow!("keeping the running copy: {e}"))?;
+        }
 
         let route_cfg = config.route_config(&name).cloned();
 
@@ -305,7 +326,7 @@ impl Route {
 
         let (tx, rx) = mpsc::channel::<RouteEvent>(256);
 
-        let ports = match existing_ports {
+        let ports = match previous.as_ref().map(|r| Rc::clone(&r.ports)) {
             Some(p) if p.decl == decl => {
                 p.redirect_inputs(&tx);
                 p
@@ -371,7 +392,6 @@ impl Route {
         let obs_senders = obs_manager.sender_map();
 
         let timer = Arc::new(Timer::new(config.default_bpm, config.default_ppqn));
-        let _timer_thread = timer.spawn(tx.clone(), RouteEvent::Timer);
 
         // Clone only what the event-loop thread needs.
         let out_conns_for_thread: HashMap<String, Arc<Mutex<MidiOutputConnection>>> = ports
@@ -385,7 +405,17 @@ impl Route {
 
         let osc_heartbeat_interval = config.osc_heartbeat_interval;
         let routes_dir = config.routes_dir.clone();
+        let previous_thread = previous.and_then(Route::shutdown);
         let thread = std::thread::spawn(move || {
+            // Let the previous copy save its state before this one loads it.
+            if let Some(prev) = previous_thread
+                && !wait_until_stopped(&prev, Instant::now() + STOP_TIMEOUT) {
+                error!(
+                    "Route '{}': previous copy did not stop within {:?} — starting the new one anyway",
+                    name_for_thread, STOP_TIMEOUT
+                );
+            }
+            let _timer_thread = timer_for_thread.spawn(tx, RouteEvent::Timer);
             if let Err(e) = run_lua_event_loop(
                 &name_for_thread,
                 &script,
