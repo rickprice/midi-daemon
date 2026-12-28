@@ -36,6 +36,9 @@ pub fn load_json_state(lua: &Lua, path: &Path) -> LuaResult<LuaTable> {
 
 /// Serialize a Lua table to `path` as pretty-printed JSON, creating the
 /// parent directory (named after the route) if it doesn't exist yet.
+///
+/// The file is replaced atomically, so being killed part-way through a save
+/// leaves the previous state intact rather than a truncated file.
 pub fn save_json_state(lua: &Lua, path: &Path, table: &LuaTable) -> anyhow::Result<()> {
     let json: serde_json::Value = lua
         .from_value(LuaValue::Table(table.clone()))
@@ -45,7 +48,9 @@ pub fn save_json_state(lua: &Lua, path: &Path, table: &LuaTable) -> anyhow::Resu
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create state dir {}", parent.display()))?;
     }
-    std::fs::write(path, text).with_context(|| format!("write state {}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("write state {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replace state {}", path.display()))?;
     Ok(())
 }
 
@@ -717,6 +722,28 @@ mod tests {
         save_json_state(&lua, &path, &table).unwrap();
 
         assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_json_state_failed_write_keeps_previous_state() {
+        let lua = lua();
+        let dir = std::env::temp_dir().join("midi_daemon_test_state_atomic");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+
+        let table = lua.create_table().unwrap();
+        table.set("x", 1).unwrap();
+        save_json_state(&lua, &path, &table).unwrap();
+        assert!(!dir.join("state.json.tmp").exists());
+
+        // Make the temporary file unwritable by putting a directory there.
+        std::fs::create_dir(dir.join("state.json.tmp")).unwrap();
+        table.set("x", 2).unwrap();
+        assert!(save_json_state(&lua, &path, &table).is_err());
+        let loaded = load_json_state(&lua, &path).unwrap();
+        assert_eq!(loaded.get::<i64>("x").unwrap(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

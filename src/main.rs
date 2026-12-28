@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
@@ -23,6 +24,10 @@ use alsa_connect::ConnectionManager;
 use config::Config;
 use obs::ObsManager;
 use route::Route;
+
+/// How long to wait for routes to run `on_shutdown()` before exiting anyway.
+/// Must stay below `TimeoutStopSec=` in the systemd units.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ── OSC dispatch ──────────────────────────────────────────────────────────────
 
@@ -292,21 +297,38 @@ impl Daemon {
 
     /// Send a `Shutdown` command to every route and wait for their event-loop
     /// threads to finish (which includes saving persisted state).
-    fn graceful_shutdown(&mut self) {
-        let to_shutdown: Vec<Route> = std::mem::take(&mut self.routes).into_values().collect();
-        let handles: Vec<std::thread::JoinHandle<()>> = to_shutdown
+    ///
+    /// Gives up on routes still running after `timeout`, so that one stuck
+    /// script can't hold the whole daemon until systemd sends SIGKILL.
+    fn graceful_shutdown(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let handles: Vec<(String, std::thread::JoinHandle<()>)> = std::mem::take(&mut self.routes)
             .into_iter()
-            .filter_map(route::Route::shutdown)
+            .filter_map(|(name, route)| route.shutdown().map(|h| (name, h)))
             .collect();
-        for h in handles {
+        let mut all_stopped = true;
+        for (name, h) in handles {
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !h.is_finished() {
+                error!(
+                    "Route '{}' did not stop within {:?} — exiting without it; its state may not be saved",
+                    name, timeout
+                );
+                all_stopped = false;
+                continue;
+            }
             if let Err(e) = h.join() {
                 let msg = e.downcast_ref::<&str>().copied()
                     .or_else(|| e.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("(unknown panic payload)");
-                warn!("Route thread panicked during shutdown: {}", msg);
+                warn!("Route '{}' thread panicked: {}", name, msg);
             }
         }
-        info!("All routes shut down");
+        if all_stopped {
+            info!("All routes shut down");
+        }
     }
 }
 
@@ -454,6 +476,12 @@ async fn main() -> Result<()> {
         cli.routes.as_deref(),
     )?;
 
+    // Signal handlers. Installed before any route starts, so a stop during
+    // startup is held for the main loop instead of killing the process.
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigusr1 = signal(SignalKind::user_defined1())?;
+
     info!("Starting midi-daemon");
     info!("Routes directory: {}", config.routes_dir.display());
 
@@ -505,11 +533,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Signal handlers
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigusr1 = signal(SignalKind::user_defined1())?;
-
     // Main event loop
     loop {
         tokio::select! {
@@ -560,6 +583,80 @@ async fn main() -> Result<()> {
         }
     }
 
-    daemon.graceful_shutdown();
+    daemon.graceful_shutdown(SHUTDOWN_TIMEOUT);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Start a route from `script` without opening ALSA ports.
+    fn add_route(daemon: &mut Daemon, name: &str, script: &str) {
+        let path = daemon.routes_dir.join(format!("{name}.lua"));
+        std::fs::write(&path, script).unwrap();
+        let ports = route::RoutePorts::without_alsa(&route::PortDecl::default());
+        let route = Route::start(&path, &daemon.config, Some(ports), &daemon.obs_manager).unwrap();
+        daemon.routes.insert(name.to_string(), route);
+    }
+
+    fn test_daemon(dir: &Path) -> Daemon {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("routes")).unwrap();
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, format!("state_dir = {:?}\n", dir.join("state"))).unwrap();
+        let config =
+            Config::find_and_load_with_overrides(Some(&config_path), Some(&dir.join("routes"))).unwrap();
+        let obs_manager = ObsManager::new(&config.obs);
+        Daemon::new(dir.join("routes"), Arc::new(config), Arc::new(ConnectionManager::new()), obs_manager)
+    }
+
+    fn saved_count(dir: &Path, route: &str) -> Option<i64> {
+        let text = std::fs::read_to_string(dir.join("state").join(route).join("state.json")).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()?["n"].as_i64()
+    }
+
+    const COUNT_OSC: &str = "
+        n = 0
+        function on_osc(msg)
+            if n == 0 then local t = os.clock(); while os.clock() - t < 0.3 do end end
+            n = n + 1
+        end
+        function on_shutdown() save_state({ n = n }) end";
+
+    // In a tokio runtime, as in main(): blocking channel sends panic there.
+    #[tokio::test]
+    async fn shutdown_saves_state_when_event_queue_is_full() {
+        let dir = std::env::temp_dir().join("midi_daemon_test_shutdown_full_queue");
+        let mut daemon = test_daemon(&dir);
+        add_route(&mut daemon, "busy", COUNT_OSC);
+
+        // The first event keeps the handler busy while the rest fill the queue.
+        let inject = daemon.routes["busy"].make_osc_injector();
+        for _ in 0..400 {
+            inject("127.0.0.1:9".parse().unwrap(), "/busy/x".into(), vec![]);
+        }
+        daemon.graceful_shutdown(Duration::from_secs(5));
+
+        // Queue capacity is 256; a few slots may have held timer ticks.
+        let n = saved_count(&dir, "busy").expect("on_shutdown() did not save state");
+        assert!(n > 200, "queued events were not handled before saving: n = {n}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_gives_up_on_stuck_route_and_saves_the_others() {
+        let dir = std::env::temp_dir().join("midi_daemon_test_shutdown_stuck");
+        let mut daemon = test_daemon(&dir);
+        // Bounded, so the leftover thread ends even if the test process lives on.
+        add_route(&mut daemon, "stuck", "
+            function on_startup() local t = os.clock(); while os.clock() - t < 5 do end end");
+        add_route(&mut daemon, "good", COUNT_OSC);
+
+        let started = Instant::now();
+        daemon.graceful_shutdown(Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(saved_count(&dir, "good"), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
