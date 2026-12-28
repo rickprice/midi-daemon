@@ -1,4 +1,5 @@
 use mlua::prelude::*;
+use crate::lua_api::LuaInt;
 use std::collections::HashMap;
 use tracing::warn;
 
@@ -41,32 +42,36 @@ struct MidiBinding {
 
 // ── MIDI key helpers ──────────────────────────────────────────────────────────
 
+fn get_int(tbl: &LuaTable, key: &str) -> Option<i64> {
+    tbl.get::<Option<LuaInt<i64>>>(key).ok().flatten().map(|v| v.0)
+}
+
 /// Build a `MidiKey` from a Lua table — works for both runtime MIDI messages
 /// and the static binding specs in `init()`.
 fn midi_key_from_table(tbl: &LuaTable) -> Option<MidiKey> {
     let msg_type: String = tbl.get::<Option<String>>("type").ok().flatten()?;
     match msg_type.as_str() {
         "cc" => {
-            let ch  = u8::try_from(tbl.get::<Option<i64>>("channel").ok().flatten()?).ok()?;
-            let ctl = u8::try_from(tbl.get::<Option<i64>>("controller").ok().flatten()?).ok()?;
+            let ch  = u8::try_from(get_int(tbl, "channel")?).ok()?;
+            let ctl = u8::try_from(get_int(tbl, "controller")?).ok()?;
             Some(MidiKey::Cc { channel: ch, controller: ctl })
         }
         "note_on" => {
-            let ch   = u8::try_from(tbl.get::<Option<i64>>("channel").ok().flatten()?).ok()?;
-            let note = u8::try_from(tbl.get::<Option<i64>>("note").ok().flatten()?).ok()?;
+            let ch   = u8::try_from(get_int(tbl, "channel")?).ok()?;
+            let note = u8::try_from(get_int(tbl, "note")?).ok()?;
             Some(MidiKey::NoteOn { channel: ch, note })
         }
         "note_off" => {
-            let ch   = u8::try_from(tbl.get::<Option<i64>>("channel").ok().flatten()?).ok()?;
-            let note = u8::try_from(tbl.get::<Option<i64>>("note").ok().flatten()?).ok()?;
+            let ch   = u8::try_from(get_int(tbl, "channel")?).ok()?;
+            let note = u8::try_from(get_int(tbl, "note")?).ok()?;
             Some(MidiKey::NoteOff { channel: ch, note })
         }
         "program_change" => {
-            let ch = u8::try_from(tbl.get::<Option<i64>>("channel").ok().flatten()?).ok()?;
+            let ch = u8::try_from(get_int(tbl, "channel")?).ok()?;
             Some(MidiKey::ProgramChange { channel: ch })
         }
         "pitch_bend" => {
-            let ch = u8::try_from(tbl.get::<Option<i64>>("channel").ok().flatten()?).ok()?;
+            let ch = u8::try_from(get_int(tbl, "channel")?).ok()?;
             Some(MidiKey::PitchBend { channel: ch })
         }
         "start"    => Some(MidiKey::Start),
@@ -85,13 +90,13 @@ fn midi_key_from_table(tbl: &LuaTable) -> Option<MidiKey> {
 fn midi_payload_raw(key: &MidiKey, msg: &LuaTable) -> Option<f64> {
     match key {
         MidiKey::Cc { .. } =>
-            msg.get::<Option<i64>>("value").ok().flatten().map(|v| v as f64),
+            get_int(msg, "value").map(|v| v as f64),
         MidiKey::NoteOn { .. } | MidiKey::NoteOff { .. } =>
-            msg.get::<Option<i64>>("velocity").ok().flatten().map(|v| v as f64),
+            get_int(msg, "velocity").map(|v| v as f64),
         MidiKey::ProgramChange { .. } =>
-            msg.get::<Option<i64>>("program").ok().flatten().map(|v| v as f64),
+            get_int(msg, "program").map(|v| v as f64),
         MidiKey::PitchBend { .. } =>
-            msg.get::<Option<i64>>("value").ok().flatten().map(|v| v as f64),
+            get_int(msg, "value").map(|v| v as f64),
         MidiKey::Start | MidiKey::Stop | MidiKey::Continue | MidiKey::Clock => None,
     }
 }

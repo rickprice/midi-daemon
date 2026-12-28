@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use midir::os::unix::{VirtualInput, VirtualOutput};
+use midir::ext::{VirtualInput, VirtualOutput};
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use mlua::prelude::*;
 use mlua::LuaSerdeExt;
@@ -29,7 +29,7 @@ pub struct ObsDecl {
 use crate::config::Config;
 use crate::lua_api::{
     lua_to_midi_bytes, lua_val_to_osc_type, midi_bytes_to_lua, osc_message_to_lua,
-    toml_table_to_lua,
+    toml_table_to_lua, LuaInt,
 };
 use crate::osc::{OscDecl, OscSender};
 use crate::timer::{Timer, TimerEvent};
@@ -464,7 +464,7 @@ fn setup_extract_lua(
     lua.globals().set("send_osc", lua.create_function(|_, _: LuaMultiValue| Ok(()))?)?;
     lua.globals().set("set_bpm", lua.create_function(|_, _: f64| Ok(()))?)?;
     lua.globals().set("get_bpm", lua.create_function(|_, ()| -> LuaResult<f64> { Ok(120.0) })?)?;
-    lua.globals().set("set_ppqn", lua.create_function(|_, _: u32| Ok(()))?)?;
+    lua.globals().set("set_ppqn", lua.create_function(|_, _: LuaInt<u32>| Ok(()))?)?;
     lua.globals().set("get_ppqn", lua.create_function(|_, ()| -> LuaResult<u32> { Ok(24) })?)?;
     lua.globals().set("log", lua.create_function(|_, _: String| Ok(()))?)?;
     lua.globals().set("save_state", lua.create_function(|_, _: LuaTable| Ok(()))?)?;
@@ -1043,7 +1043,7 @@ fn register_timer_fns(lua: &Lua, timer: &Arc<Timer>) -> LuaResult<()> {
     }
     {
         let t = Arc::clone(timer);
-        let f = lua.create_function(move |_, ppqn: u32| {
+        let f = lua.create_function(move |_, LuaInt(ppqn): LuaInt<u32>| {
             t.set_ppqn(ppqn);
             Ok(())
         })?;
@@ -1220,7 +1220,7 @@ fn register_obs_fns(
 
     {
         let f = lua.create_function(
-            move |lua, (conn, request, args, timeout_ms): (String, String, LuaValue, u64)| -> LuaResult<(bool, LuaValue, LuaValue)> {
+            move |lua, (conn, request, args, LuaInt(timeout_ms)): (String, String, LuaValue, LuaInt<u64>)| -> LuaResult<(bool, LuaValue, LuaValue)> {
                 let Some(tx) = senders.get(&conn) else {
                     let err = lua.create_string(format!("unknown OBS connection '{conn}'"))?;
                     return Ok((false, LuaValue::Nil, LuaValue::String(err)));
