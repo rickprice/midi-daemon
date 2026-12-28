@@ -154,37 +154,57 @@ pub fn midi_bytes_to_lua(lua: &Lua, bytes: &[u8]) -> LuaResult<LuaTable> {
     Ok(msg)
 }
 
+/// An integer read from a Lua script, dropping any fractional part.
+///
+/// Scripts often scale values (`msg.velocity * 0.8`) without rounding, and
+/// `mlua` refuses to convert the resulting float to an integer by itself.
+pub(crate) struct LuaInt<T>(pub T);
+
+impl<T: FromLua> FromLua for LuaInt<T> {
+    fn from_lua(value: LuaValue, lua: &Lua) -> LuaResult<Self> {
+        let value = match value {
+            LuaValue::Number(n) => LuaValue::Number(n.trunc()),
+            LuaValue::String(_) => match lua.coerce_number(value.clone())? {
+                Some(n) if n.fract() != 0.0 => LuaValue::Number(n.trunc()),
+                _ => value,
+            },
+            other => other,
+        };
+        T::from_lua(value, lua).map(LuaInt)
+    }
+}
+
 /// Convert a Lua table back to raw MIDI bytes for sending.
 pub fn lua_to_midi_bytes(msg: &LuaTable) -> LuaResult<Vec<u8>> {
     let msg_type: String = msg.get("type")?;
 
     match msg_type.as_str() {
         "note_on" => {
-            let ch: u8 = msg.get::<u8>("channel")?.saturating_sub(1) & 0x0F;
-            let note: u8 = msg.get("note")?;
-            let vel: u8 = msg.get("velocity")?;
+            let ch: u8 = msg.get::<LuaInt<u8>>("channel")?.0.saturating_sub(1) & 0x0F;
+            let LuaInt(note): LuaInt<u8> = msg.get("note")?;
+            let LuaInt(vel): LuaInt<u8> = msg.get("velocity")?;
             Ok(vec![0x90 | ch, note, vel])
         }
         "note_off" => {
-            let ch: u8 = msg.get::<u8>("channel")?.saturating_sub(1) & 0x0F;
-            let note: u8 = msg.get("note")?;
-            let vel: u8 = msg.get::<Option<u8>>("velocity")?.unwrap_or(0);
+            let ch: u8 = msg.get::<LuaInt<u8>>("channel")?.0.saturating_sub(1) & 0x0F;
+            let LuaInt(note): LuaInt<u8> = msg.get("note")?;
+            let vel: u8 = msg.get::<Option<LuaInt<u8>>>("velocity")?.map_or(0, |v| v.0);
             Ok(vec![0x80 | ch, note, vel])
         }
         "cc" => {
-            let ch: u8 = msg.get::<u8>("channel")?.saturating_sub(1) & 0x0F;
-            let cc: u8 = msg.get("controller")?;
-            let val: u8 = msg.get("value")?;
+            let ch: u8 = msg.get::<LuaInt<u8>>("channel")?.0.saturating_sub(1) & 0x0F;
+            let LuaInt(cc): LuaInt<u8> = msg.get("controller")?;
+            let LuaInt(val): LuaInt<u8> = msg.get("value")?;
             Ok(vec![0xB0 | ch, cc, val])
         }
         "program_change" => {
-            let ch: u8 = msg.get::<u8>("channel")?.saturating_sub(1) & 0x0F;
-            let prog: u8 = msg.get("program")?;
+            let ch: u8 = msg.get::<LuaInt<u8>>("channel")?.0.saturating_sub(1) & 0x0F;
+            let LuaInt(prog): LuaInt<u8> = msg.get("program")?;
             Ok(vec![0xC0 | ch, prog])
         }
         "pitch_bend" => {
-            let ch: u8 = msg.get::<u8>("channel")?.saturating_sub(1) & 0x0F;
-            let value: i16 = msg.get("value")?;
+            let ch: u8 = msg.get::<LuaInt<u8>>("channel")?.0.saturating_sub(1) & 0x0F;
+            let LuaInt(value): LuaInt<i16> = msg.get("value")?;
             let v = (value + 8192).clamp(0, 16383).cast_unsigned();
             let lsb = (v & 0x7F) as u8;
             let msb = ((v >> 7) & 0x7F) as u8;
@@ -199,7 +219,7 @@ pub fn lua_to_midi_bytes(msg: &LuaTable) -> LuaResult<Vec<u8>> {
             let len = data.len()?;
             let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
             for i in 1..=len {
-                bytes.push(data.get::<u8>(i)?);
+                bytes.push(data.get::<LuaInt<u8>>(i)?.0);
             }
             Ok(bytes)
         }
@@ -760,5 +780,43 @@ mod tests {
         assert_eq!(t.len().unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_drops_fractional_part_of_values() {
+        let lua = lua();
+        let encode = |src: &str| {
+            let msg: LuaTable = lua.load(src).eval().unwrap();
+            lua_to_midi_bytes(&msg).unwrap()
+        };
+        assert_eq!(
+            encode("{ type = 'note_on', channel = 1, note = 60, velocity = 99 * 0.8 }"),
+            [0x90, 60, 79],
+        );
+        assert_eq!(
+            encode("{ type = 'note_off', channel = 1, note = 60.5, velocity = 0.9 }"),
+            [0x80, 60, 0],
+        );
+        assert_eq!(
+            encode("{ type = 'cc', channel = 2, controller = 7, value = '64.7' }"),
+            [0xB1, 7, 64],
+        );
+        assert_eq!(
+            encode("{ type = 'pitch_bend', channel = 1, value = -0.5 }"),
+            encode("{ type = 'pitch_bend', channel = 1, value = 0 }"),
+        );
+        assert_eq!(encode("{ type = 'raw', data = { 0xF0, 1.9, 0xF7 } }"), [0xF0, 1, 0xF7]);
+    }
+
+    #[test]
+    fn encode_out_of_range_value_is_error() {
+        let lua = lua();
+        for value in ["300.5", "-1.5", "0/0", "1/0"] {
+            let msg: LuaTable = lua
+                .load(format!("{{ type = 'cc', channel = 1, controller = 7, value = {value} }}"))
+                .eval()
+                .unwrap();
+            assert!(lua_to_midi_bytes(&msg).is_err(), "{value}");
+        }
     }
 }
